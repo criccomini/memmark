@@ -3,27 +3,37 @@
 # Portable to macOS and Linux. Default is fast mode; Linux smaps metrics only with --smaps.
 
 set -euo pipefail
-IFS=$' 	\n'
-LC_ALL=C
+IFS=$' \t\n'
+
+# Preserve caller's LC_ALL for launched commands while forcing C locale for internal tools
+ORIG_LC_ALL_SET=0
+ORIG_LC_ALL=""
+if [[ ${LC_ALL+x} == x ]]; then
+  ORIG_LC_ALL_SET=1
+  ORIG_LC_ALL="$LC_ALL"
+fi
+export LC_ALL=C
 
 # Globals used by traps
 ROOT_PID=""
 LAUNCHED=0
 STOP_REQUESTED=0
 INT_COUNT=0
+SLEEP_PID=""
+NOW_MS_METHOD=""
 
 VERSION="0.1.0"
 
 usage() {
-  cat <<'USAGE'
-memmark - sample memory usage over time
+  cat <<USAGE
+memmark v${VERSION} - sample memory usage over time
 
 Usage:
   memmark.sh --pid <PID> [options]
   memmark.sh [options] -- <COMMAND ...>
 
 Options:
-  --pid <PID>            Attach to an existing PID (mutually exclusive with command).
+  --pid <PID>           Attach to an existing PID (mutually exclusive with command).
   --interval <DUR>      Sampling interval (e.g., 200ms, 1s, 2m). Default: 1s.
   --duration <DUR>      Maximum duration to run (e.g., 30s, 5m). Default: until target exits.
   --out <PATH>          CSV output path. Use - for stdout. Default: memmark.csv
@@ -42,11 +52,22 @@ err() { printf '[memmark][error] %s\n' "$*" >&2; }
 
 have_cmd() { command -v "$1" >/dev/null 2>&1; }
 
+require_opt_arg() {
+  local opt="$1" argc="$2"
+  if [[ $argc -lt 2 ]]; then
+    err "Option $opt requires an argument"
+    usage >&2
+    exit 2
+  fi
+}
+
 # Parse human durations into milliseconds. Supports: ms, s, m, h. Allows decimals.
 # e.g., 200ms -> 200; 1s -> 1000; 2.5s -> 2500; 2m -> 120000
 parse_duration_to_ms() {
   local input="$1"
-  if [[ -z "$input" ]]; then echo 0; return; fi
+  if [[ -z "$input" ]]; then
+    err "Invalid duration: (empty)"; exit 2
+  fi
   local num unit
   if [[ "$input" =~ ^([0-9]+(\.[0-9]+)?)(ms|s|m|h)$ ]]; then
     num="${BASH_REMATCH[1]}"; unit="${BASH_REMATCH[3]}"
@@ -57,30 +78,42 @@ parse_duration_to_ms() {
     err "Invalid duration: $input"; exit 2
   fi
   case "$unit" in
-    ms) awk -v n="$num" 'BEGIN{printf "%d", n}' ;;
-    s)  awk -v n="$num" 'BEGIN{printf "%d", n*1000}' ;;
-    m)  awk -v n="$num" 'BEGIN{printf "%d", n*60*1000}' ;;
-    h)  awk -v n="$num" 'BEGIN{printf "%d", n*3600*1000}' ;;
+    ms) awk -v n="$num" 'BEGIN{printf "%.0f", n}' ;;
+    s)  awk -v n="$num" 'BEGIN{printf "%.0f", n*1000}' ;;
+    m)  awk -v n="$num" 'BEGIN{printf "%.0f", n*60*1000}' ;;
+    h)  awk -v n="$num" 'BEGIN{printf "%.0f", n*3600*1000}' ;;
     *)  echo 0 ;;
   esac
 }
 
-# Current Unix epoch milliseconds, with fallbacks for macOS without GNU date
-now_ms() {
-  if have_cmd python3; then python3 - <<'PY'
-import time
-print(int(time.time()*1000))
-PY
-  elif have_cmd python; then python - <<'PY'
-import time
-print(int(time.time()*1000))
-PY
-  elif have_cmd perl; then perl -MTime::HiRes=time -e 'printf("%d\n", int(time()*1000))'
-  elif date +%s%3N >/dev/null 2>&1; then date +%s%3N
-  else
-    # Fallback seconds only
-    printf "%d\n" $(( $(date +%s) * 1000 ))
+# Detect best numeric millisecond clock once; guards against BSD/BusyBox date printing "%3N"/"3N"
+detect_now_ms_method() {
+  local d=""
+  if have_cmd gdate; then
+    d=$(gdate +%s%3N 2>/dev/null || true)
+    if [[ "$d" =~ ^[0-9]+$ ]]; then NOW_MS_METHOD="gdate"; return; fi
   fi
+  d=$(date +%s%3N 2>/dev/null || true)
+  if [[ "$d" =~ ^[0-9]+$ ]]; then NOW_MS_METHOD="date_ms"; return; fi
+  if have_cmd python3; then NOW_MS_METHOD="python3"; return; fi
+  if have_cmd python; then NOW_MS_METHOD="python"; return; fi
+  if have_cmd perl; then NOW_MS_METHOD="perl"; return; fi
+  NOW_MS_METHOD="date_s"
+}
+
+# Current Unix epoch milliseconds, with fallbacks for macOS/BSD without GNU date
+now_ms() {
+  if [[ -z "$NOW_MS_METHOD" ]]; then
+    detect_now_ms_method
+  fi
+  case "$NOW_MS_METHOD" in
+    gdate)   gdate +%s%3N ;;
+    date_ms) date +%s%3N ;;
+    python3) python3 -c 'import time; print(int(time.time()*1000))' ;;
+    python)  python -c 'import time; print(int(time.time()*1000))' ;;
+    perl)    perl -MTime::HiRes=time -e 'printf("%d\n", int(time()*1000))' ;;
+    *)       printf "%d\n" $(( $(date +%s) * 1000 )) ;;
+  esac
 }
 
 iso8601_utc() {
@@ -88,10 +121,16 @@ iso8601_utc() {
   if have_cmd gdate; then gdate -u +%Y-%m-%dT%H:%M:%SZ || true; else date -u +%Y-%m-%dT%H:%M:%SZ || true; fi
 }
 
-join_by_comma() { local IFS=','; echo "$*"; }
-
-# Return 0 if pid is alive, else 1
-pid_alive() { kill -0 "$1" 2>/dev/null; }
+# Return 0 if pid is a valid positive integer, exists, and is not a zombie; else 1.
+# Uses ps so processes owned by other users (where kill -0 returns EPERM) are detected accurately.
+pid_alive() {
+  local pid="${1:-}"
+  [[ "$pid" =~ ^[1-9][0-9]*$ ]] || return 1
+  local st
+  st=$(ps -o state= -p "$pid" 2>/dev/null || true)
+  st=${st//[[:space:]]/}
+  [[ -n "$st" && "$st" != Z* ]]
+}
 
 OS=$(uname -s)
 IS_DARWIN=0; IS_LINUX=0
@@ -99,130 +138,209 @@ case "$OS" in
   Darwin) IS_DARWIN=1 ;;
   Linux)  IS_LINUX=1  ;;
   *) warn "Unsupported OS $OS. Some features may not work." ;;
- esac
+esac
 
-# Collect descendant PIDs including root, using ps pid/ppid pairs (portable)
+# Collect descendant PIDs including root, using ps pid/ppid/state (portable).
+# Emits nothing if root is not alive or is a zombie.
 collect_descendants() {
   local root="$1"
-  local pairs
-  pairs=$(ps -eo pid=,ppid= || true)
-  # Initialize set: space-padded string for quick membership checks
-  local set=" $root "
-  local added=1
-  while [[ $added -eq 1 ]]; do
-    added=0
-    while read -r pid ppid; do
-      [[ -z "$pid" || -z "$ppid" ]] && continue
-      if [[ "$set" == *" $ppid "* && "$set" != *" $pid "* ]]; then
-        set+="$pid "
-        added=1
-      fi
-    done <<<"$pairs"
-  done
-  # Emit newline-separated PIDs
-  printf "%s\n" $set | awk 'NF>0 && $1 ~ /^[0-9]+$/{print $1}'
+  [[ "$root" =~ ^[1-9][0-9]*$ ]] || return 0
+  ps -eo pid=,ppid=,state= 2>/dev/null | awk -v root="$root" '
+    $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ {
+      if (substr($3, 1, 1) == "Z") next
+      alive[$1] = 1
+      ppid[$1] = $2
+    }
+    END {
+      if (!(root in alive)) exit 0
+      in_tree[root] = 1
+      changed = 1
+      while (changed) {
+        changed = 0
+        for (p in alive) {
+          if (!(p in in_tree) && (ppid[p] in in_tree)) {
+            in_tree[p] = 1
+            changed = 1
+          }
+        }
+      }
+      for (p in in_tree) print p
+    }
+  ' || true
 }
 
 sum_ps_rss_vsz_kib() {
-  # Args: newline-separated PID list
   local pids=("$@")
-  if [[ ${#pids[@]} -eq 0 ]]; then echo "0 0"; return; fi
+  if [[ ${#pids[@]} -eq 0 ]]; then return 1; fi
   # Build comma-separated list for ps -p (portable on macOS & Linux)
   local csv
   csv=$(printf ",%s" "${pids[@]}"); csv=${csv:1}
   # Sum rss and vsz; both are in KiB on Linux and macOS
-  local rss_vsz
-  rss_vsz=$(ps -o rss=,vsz= -p "$csv" 2>/dev/null | awk '{rss+=$1; vsz+=$2} END{printf "%d %d", rss+0, vsz+0}') || rss_vsz="0 0"
-  echo "$rss_vsz"
+  local out
+  if ! out=$(ps -o rss=,vsz= -p "$csv" 2>/dev/null | awk '
+    NF >= 2 && $1 ~ /^[0-9]+$/ && $2 ~ /^[0-9]+$/ { rss += $1; vsz += $2; n++ }
+    END { if (n > 0) printf "%.0f %.0f", rss, vsz; else exit 1 }
+  '); then
+    return 1
+  fi
+  echo "$out"
 }
 
 linux_smaps_pss_swap() {
-  # Args: newline-separated PID list
-  local total_pss=0 total_swap=0
-  local pid
+  local total_pss=0 total_swap=0 any_ok=0
+  local pid smap out pss swap
   for pid in "$@"; do
-    local smap="/proc/$pid/smaps"
-    if [[ -r "$smap" ]]; then
-      # Sum Pss and Swap in KiB
-      local pss swap
-      pss=$(awk '/^Pss:/ {s+=$2} END{printf "%d", s+0}' "$smap" 2>/dev/null || echo 0)
-      swap=$(awk '/^Swap:/ {s+=$2} END{printf "%d", s+0}' "$smap" 2>/dev/null || echo 0)
-      total_pss=$(( total_pss + pss ))
-      total_swap=$(( total_swap + swap ))
+    smap="/proc/$pid/smaps"
+    [[ -r "$smap" ]] || continue
+    if out=$(awk '/^Pss:/ {p+=$2} /^Swap:/ {s+=$2} END{printf "%.0f %.0f", p+0, s+0}' "$smap" 2>/dev/null); then
+      read -r pss swap <<<"$out"
+      if [[ "$pss" =~ ^[0-9]+$ && "$swap" =~ ^[0-9]+$ ]]; then
+        total_pss=$(( total_pss + pss ))
+        total_swap=$(( total_swap + swap ))
+        any_ok=1
+      fi
     fi
   done
-  printf "%d %d\n" "$total_pss" "$total_swap"
+  if [[ $any_ok -eq 1 ]]; then
+    printf "%d %d\n" "$total_pss" "$total_swap"
+  else
+    return 1
+  fi
 }
 
 linux_mapped_regions() {
-  local total=0 pid
+  local total=0 any_ok=0
+  local pid maps c
   for pid in "$@"; do
-    local maps="/proc/$pid/maps"
-    if [[ -r "$maps" ]]; then
-      local c
-      c=$(wc -l < "$maps" 2>/dev/null || echo 0)
-      total=$(( total + c ))
+    maps="/proc/$pid/maps"
+    [[ -r "$maps" ]] || continue
+    # Open inside awk (not shell redirection) so EACCES/ENOENT/ESRCH never leak stderr or corrupt output
+    if c=$(awk 'END{printf "%d", NR+0}' "$maps" 2>/dev/null); then
+      if [[ "$c" =~ ^[0-9]+$ ]]; then
+        total=$(( total + c ))
+        any_ok=1
+      fi
     fi
   done
-  echo "$total"
+  if [[ $any_ok -eq 1 ]]; then
+    echo "$total"
+  else
+    return 1
+  fi
 }
 
+signal_tree() {
+  local sig="$1" root="$2"
+  [[ -z "$root" ]] && return 0
+  local pids=() _p
+  while IFS= read -r _p; do
+    [[ -n "$_p" ]] && pids+=("$_p")
+  done < <(collect_descendants "$root")
+  if [[ ${#pids[@]} -gt 0 ]]; then
+    kill -"$sig" "${pids[@]}" 2>/dev/null || true
+  else
+    kill -"$sig" "$root" 2>/dev/null || true
+  fi
+}
+
+# shellcheck disable=SC2329 # invoked indirectly via INT/TERM traps
+interrupt_sleep() {
+  if [[ -n "${SLEEP_PID:-}" ]]; then
+    kill -TERM "$SLEEP_PID" 2>/dev/null || true
+  fi
+}
+
+# shellcheck disable=SC2329 # invoked via trap on_sigint INT
 on_sigint() {
   STOP_REQUESTED=1
   INT_COUNT=$((INT_COUNT+1))
+  interrupt_sleep
   # Only forward to launched commands; do not kill attached PIDs we didn't start.
   if [[ $LAUNCHED -eq 1 && -n "$ROOT_PID" ]]; then
     local sig="INT"
     if [[ $INT_COUNT -ge 3 ]]; then sig="KILL"; elif [[ $INT_COUNT -ge 2 ]]; then sig="TERM"; fi
-    kill -"$sig" "$ROOT_PID" 2>/dev/null || true
+    signal_tree "$sig" "$ROOT_PID"
   fi
 }
 
+# shellcheck disable=SC2329 # invoked via trap on_sigterm TERM
 on_sigterm() {
   STOP_REQUESTED=1
+  interrupt_sleep
   if [[ $LAUNCHED -eq 1 && -n "$ROOT_PID" ]]; then
-    kill -TERM "$ROOT_PID" 2>/dev/null || true
+    signal_tree TERM "$ROOT_PID"
   fi
 }
 
-# macOS: attempt to sum physical footprint and region counts via vmmap -summary
+# macOS: sum physical footprint (KiB) and region counts via vmmap -summary.
+# Outputs "<phys_kib>,<regions>" where either side is empty if unavailable.
 macos_vmmap_footprint_regions() {
-  local total_kib=0 total_regions=0 pid
-  if ! have_cmd vmmap; then echo "0 0"; return; fi
+  local total_kib=0 total_regions=0 any_pf=0 any_reg=0 pid out parsed pf reg
+  if ! have_cmd vmmap; then printf ",\n"; return 0; fi
   for pid in "$@"; do
-    # vmmap -summary can be slow; best-effort parsing
-    local out
     out=$(vmmap -summary "$pid" 2>/dev/null || true)
     [[ -z "$out" ]] && continue
 
-    # Physical Footprint: handle formats like "120.5M", "120.5 MB", "120.5MiB"
-    local pf_line pf_token num unit kib
-    pf_line=$(printf "%s\n" "$out" | awk 'tolower($0) ~ /physical[[:space:]]+footprint/ {print; exit}')
-    if [[ -n "$pf_line" ]]; then
-      pf_token=$(printf "%s\n" "$pf_line" | grep -Eio '[0-9]+([.,][0-9]+)?[[:space:]]*(k|m|g|t)i?b?' | head -n1 | tr '[:upper:]' '[:lower:]' | tr -d ' ')
-      if [[ -n "$pf_token" ]]; then
-        pf_token=${pf_token/,/.}
-        num=$(printf "%s\n" "$pf_token" | grep -Eo '^[0-9]+(\.[0-9]+)?')
-        unit=$(printf "%s\n" "$pf_token" | sed -E 's/^[0-9]+(\.[0-9]+)?//')
-        case "$unit" in
-          k|kb|kib|"") kib=$(awk -v n="$num" 'BEGIN{printf "%d", n}') ;;
-          m|mb|mib)     kib=$(awk -v n="$num" 'BEGIN{printf "%d", n*1024}') ;;
-          g|gb|gib)     kib=$(awk -v n="$num" 'BEGIN{printf "%d", n*1048576}') ;;
-          t|tb|tib)     kib=$(awk -v n="$num" 'BEGIN{printf "%d", n*1073741824}') ;;
-          *)            kib="" ;;
-        esac
-        [[ -n "$kib" ]] && total_kib=$(( total_kib + kib ))
-      fi
-    fi
+    parsed=$(printf "%s\n" "$out" | awk '
+      BEGIN { got_pf = 0; got_reg = 0; in_region_table = 0; seen_malloc = 0 }
+      {
+        low = tolower($0)
+        # Prefer exact "Physical footprint:" (not "(peak)")
+        if (!got_pf && low ~ /^[[:space:]]*physical[[:space:]]+footprint[[:space:]]*:/) {
+          rest = low
+          sub(/^[^:]*:[[:space:]]*/, "", rest)
+          if (match(rest, /^[0-9]+([.,][0-9]+)?[[:space:]]*((k|m|g|t)i?b?|b)/)) {
+            tok = substr(rest, RSTART, RLENGTH)
+            gsub(/[[:space:]]+/, "", tok)
+            gsub(/,/, ".", tok)
+            num = tok
+            sub(/[^0-9.].*$/, "", num)
+            unit = tok
+            sub(/^[0-9]+(\.[0-9]+)?/, "", unit)
+            val = num + 0
+            if (unit == "b") kib = int(val / 1024)
+            else if (unit == "k" || unit == "kb" || unit == "kib") kib = int(val)
+            else if (unit == "m" || unit == "mb" || unit == "mib") kib = int(val * 1024)
+            else if (unit == "g" || unit == "gb" || unit == "gib") kib = int(val * 1048576)
+            else if (unit == "t" || unit == "tb" || unit == "tib") kib = int(val * 1073741824)
+            else kib = -1
+            if (kib >= 0) { pf = kib; got_pf = 1 }
+          }
+        }
+        if ($0 ~ /REGION[[:space:]]+TYPE/) {
+          in_region_table = 1
+        }
+        if ($0 ~ /MALLOC[[:space:]]+ZONE/) {
+          seen_malloc = 1
+          in_region_table = 0
+        }
+        # Match the TOTAL row of the REGION TYPE table (COUNT is the final numeric column)
+        if (!got_reg && (in_region_table || !seen_malloc) && $1 == "TOTAL" && NF >= 2 && $NF ~ /^[0-9]+$/) {
+          reg = $NF + 0
+          got_reg = 1
+          in_region_table = 0
+        }
+      }
+      END {
+        printf "%s,%s\n", (got_pf ? pf : ""), (got_reg ? reg : "")
+      }
+    ' || printf ",\n")
 
-    # Regions count (best effort): try to find a numeric value on any line mentioning 'regions'
-    local reg
-    reg=$(printf "%s\n" "$out" | awk 'tolower($0) ~ /regions/ {print}' | grep -Eo '[0-9]+' | head -n1 || true)
-    if [[ -n "$reg" ]]; then
+    IFS=, read -r pf reg <<<"$parsed"
+    if [[ "$pf" =~ ^[0-9]+$ ]]; then
+      total_kib=$(( total_kib + pf ))
+      any_pf=1
+    fi
+    if [[ "$reg" =~ ^[0-9]+$ ]]; then
       total_regions=$(( total_regions + reg ))
+      any_reg=1
     fi
   done
-  printf "%d %d\n" "$total_kib" "$total_regions"
+
+  local pf_out="" reg_out=""
+  [[ $any_pf -eq 1 ]] && pf_out="$total_kib"
+  [[ $any_reg -eq 1 ]] && reg_out="$total_regions"
+  printf "%s,%s\n" "$pf_out" "$reg_out"
 }
 
 write_header_if_needed() {
@@ -245,80 +363,177 @@ append_csv_row() {
   fi
 }
 
+gnuplot_escape() {
+  local sq="'"
+  printf '%s' "${1//$sq/$sq$sq}"
+}
+
 # Generate a chart via gnuplot using csv at $1 to PNG at $2
 generate_chart() {
   local csv="$1" png="$2" title="memmark"
-  if ! have_cmd gnuplot; then warn "gnuplot not found; skipping chart"; return; fi
-  if [[ ! -s "$csv" ]]; then warn "CSV '$csv' missing or empty; skipping chart"; return; fi
-  gnuplot -persist <<GP
+  if ! have_cmd gnuplot; then warn "gnuplot not found; skipping chart"; return 0; fi
+  if [[ ! -s "$csv" ]]; then warn "CSV '$csv' missing or empty; skipping chart"; return 0; fi
+
+  local data_rows has_swap has_pos_y
+  data_rows=$(awk -F, 'NR>1 && NF>=6 {c++} END{printf "%d", c+0}' "$csv" 2>/dev/null || echo 0)
+  if [[ $data_rows -lt 1 ]]; then
+    warn "CSV '$csv' has no data rows; skipping chart"
+    return 0
+  fi
+  has_swap=$(awk -F, 'NR>1 && $7 ~ /^[0-9]+$/ && ($7+0) > 0 {found=1; exit} END{printf "%d", found+0}' "$csv" 2>/dev/null || echo 0)
+  has_pos_y=$(awk -F, 'NR>1 && (($5 ~ /^[0-9]+$/ && ($5+0) > 0) || ($6 ~ /^[0-9]+$/ && ($6+0) > 0) || ($7 ~ /^[0-9]+$/ && ($7+0) > 0)) {found=1; exit} END{printf "%d", found+0}' "$csv" 2>/dev/null || echo 0)
+
+  local csv_esc png_esc title_esc
+  csv_esc=$(gnuplot_escape "$csv")
+  png_esc=$(gnuplot_escape "$png")
+  title_esc=$(gnuplot_escape "$title")
+
+  local style="lines lw 2"
+  if [[ $data_rows -lt 2 ]]; then
+    style="points pt 7 ps 1.5"
+  fi
+
+  local yscale_cmds=""
+  if [[ $has_pos_y -eq 1 ]]; then
+    yscale_cmds=$'set logscale y\nset yrange [1:*]'
+  fi
+
+  local plot_cmd
+  plot_cmd="'${csv_esc}' every ::1 using (column(2)/1000):5 with ${style} title 'RSS KiB'"
+  plot_cmd+=", '${csv_esc}' every ::1 using (column(2)/1000):6 with ${style} title 'VSZ KiB'"
+  if [[ $has_swap -eq 1 ]]; then
+    plot_cmd+=", '${csv_esc}' every ::1 using (column(2)/1000):7 with ${style} title 'SWAP KiB'"
+  fi
+
+  gnuplot <<GP
 set datafile separator ','
 set terminal pngcairo size 1280,720
-set output '${png}'
+set output '${png_esc}'
 set grid
 set key outside
 set xdata time
 set timefmt '%s'
 set format x '%H:%M:%S'
-set logscale y
-set yrange [1:*]
-set title '${title}'
-plot \
-  '${csv}' using (column(2)/1000):5 with lines lw 2 title 'RSS KiB', \
-  '${csv}' using (column(2)/1000):6 with lines lw 2 title 'VSZ KiB', \
-  '${csv}' using (column(2)/1000):7 with lines lw 2 title 'SWAP KiB'
+${yscale_cmds}
+set title '${title_esc}'
+plot ${plot_cmd}
 GP
 }
 
+# Interruptible sleep so SIGINT/SIGTERM traps fire immediately without aborting under set -e
 sleep_seconds() {
-  local seconds=$1
-  if have_cmd usleep; then
-    usleep $(awk -v s="$seconds" 'BEGIN{printf "%d", s*1000000}')
-  else
-    sleep "$seconds"
+  local seconds="$1"
+  [[ $STOP_REQUESTED -eq 1 ]] && return 0
+  sleep "$seconds" &
+  SLEEP_PID=$!
+  if [[ $STOP_REQUESTED -eq 1 ]]; then
+    kill -TERM "$SLEEP_PID" 2>/dev/null || true
+    wait "$SLEEP_PID" 2>/dev/null || true
+    SLEEP_PID=""
+    return 0
+  fi
+  wait "$SLEEP_PID" 2>/dev/null || true
+  if [[ $STOP_REQUESTED -eq 1 ]]; then
+    kill -TERM "$SLEEP_PID" 2>/dev/null || true
+    wait "$SLEEP_PID" 2>/dev/null || true
+  fi
+  SLEEP_PID=""
+}
+
+# Wait for launched root process, continuing across trapped signals so 3-stage SIGINT escalation works
+wait_for_root() {
+  local pid="$1" ec=0
+  while :; do
+    ec=0
+    wait "$pid" 2>/dev/null || ec=$?
+    if [[ $ec -gt 128 ]] && pid_alive "$pid"; then
+      continue
+    fi
+    break
+  done
+  return "$ec"
+}
+
+# Stop launched command when --duration expires (TERM, short grace period, then KILL)
+stop_launched_on_duration() {
+  local pid="$1"
+  if ! pid_alive "$pid"; then
+    return 0
+  fi
+  signal_tree TERM "$pid"
+  local i=0
+  while [[ $i -lt 20 ]]; do
+    if ! pid_alive "$pid"; then
+      return 0
+    fi
+    sleep 0.05 2>/dev/null || true
+    i=$((i + 1))
+  done
+  if pid_alive "$pid"; then
+    signal_tree KILL "$pid"
   fi
 }
 
 main() {
-  local root_pid="" out_path="memmark.csv" interval_ms=1000 duration_ms=0 do_smaps=0 chart_path="" mode=""
+  local root_pid="" pid_set=0 out_path="memmark.csv" interval_ms=1000 duration_ms=0 duration_set=0 do_smaps=0 chart_path="" chart_set=0
   local -a cmd=()
 
   while [[ $# -gt 0 ]]; do
     case "$1" in
-      --pid)       root_pid="${2:-}"; shift 2 ;;
-      --interval)  interval_ms=$(parse_duration_to_ms "${2:-}"); shift 2 ;;
-      --duration)  duration_ms=$(parse_duration_to_ms "${2:-}"); shift 2 ;;
-      --out)       out_path="${2:-}"; shift 2 ;;
+      --pid)       require_opt_arg "$1" "$#"; root_pid="$2"; pid_set=1; shift 2 ;;
+      --interval)  require_opt_arg "$1" "$#"; interval_ms=$(parse_duration_to_ms "$2"); shift 2 ;;
+      --duration)  require_opt_arg "$1" "$#"; duration_ms=$(parse_duration_to_ms "$2"); duration_set=1; shift 2 ;;
+      --out)       require_opt_arg "$1" "$#"; out_path="$2"; shift 2 ;;
       --smaps)     do_smaps=1; shift ;;
-      --chart)     chart_path="${2:-}"; shift 2 ;;
+      --chart)     require_opt_arg "$1" "$#"; chart_path="$2"; chart_set=1; shift 2 ;;
       -h|--help)   usage; exit 0 ;;
-      --)          shift; cmd=("$@"); break ;;
-      *)           err "Unknown argument: $1"; usage; exit 2 ;;
+      --)          shift; if [[ $# -gt 0 ]]; then cmd=("$@"); fi; break ;;
+      *)           err "Unknown argument: $1"; usage >&2; exit 2 ;;
     esac
   done
 
-  if [[ -n "$root_pid" && ${#cmd[@]} -gt 0 ]]; then err "--pid is mutually exclusive with command"; exit 2; fi
-  if [[ -z "$root_pid" && ${#cmd[@]} -eq 0 ]]; then err "Provide --pid or a command after -- (see --help for more details)"; exit 2; fi
+  if [[ $pid_set -eq 1 && ${#cmd[@]} -gt 0 ]]; then err "--pid is mutually exclusive with command"; exit 2; fi
+  if [[ $pid_set -eq 0 && ${#cmd[@]} -eq 0 ]]; then err "Provide --pid or a command after -- (see --help for more details)"; exit 2; fi
+  if [[ $pid_set -eq 1 && ! "$root_pid" =~ ^[1-9][0-9]*$ ]]; then err "Invalid PID: $root_pid"; exit 2; fi
+  if [[ $interval_ms -le 0 ]]; then err "--interval must be greater than 0"; exit 2; fi
+  if [[ $duration_set -eq 1 && $duration_ms -le 0 ]]; then err "--duration must be greater than 0"; exit 2; fi
+  if [[ -z "$out_path" ]]; then err "--out path cannot be empty"; exit 2; fi
+  if [[ $chart_set -eq 1 && -z "$chart_path" ]]; then err "--chart path cannot be empty"; exit 2; fi
 
-  local launched=0 cmd_exit=0
+  # In attach mode, verify PID is alive before creating/overwriting output CSV
+  if [[ ${#cmd[@]} -eq 0 ]]; then
+    if ! pid_alive "$root_pid"; then err "PID $root_pid not running"; exit 1; fi
+  fi
+
+  # Initialize output CSV before launching any child so failures never orphan a background command
+  write_header_if_needed "$out_path"
+
+  # Install traps before launch so signals are handled immediately
+  trap on_sigint INT
+  trap on_sigterm TERM
+
+  local launched=0 cmd_exit=0 duration_expired=0
   if [[ ${#cmd[@]} -gt 0 ]]; then
-    # Launch command in background
-    ("${cmd[@]}") &
+    # Launch command in background with caller's original LC_ALL and default INT/QUIT dispositions
+    (
+      trap - INT QUIT TERM
+      if [[ $ORIG_LC_ALL_SET -eq 1 ]]; then
+        export LC_ALL="$ORIG_LC_ALL"
+      else
+        unset LC_ALL
+      fi
+      exec "${cmd[@]}"
+    ) &
     root_pid=$!
     launched=1
     log "Launched command as PID $root_pid"
-  else
-    if ! pid_alive "$root_pid"; then err "PID $root_pid not running"; exit 1; fi
   fi
 
   # Export to globals for trap handlers
   ROOT_PID="$root_pid"
   LAUNCHED=$launched
 
-  # Install traps to forward signals and stop sampling
-  trap on_sigint INT
-  trap on_sigterm TERM
-
-  write_header_if_needed "$out_path"
+  detect_now_ms_method
 
   local start_ms now end_ms
   start_ms=$(now_ms)
@@ -332,14 +547,12 @@ main() {
     if [[ $STOP_REQUESTED -eq 1 ]]; then break; fi
     if [[ $end_ms -gt 0 ]]; then
       now=$(now_ms)
-      if [[ $now -ge $end_ms ]]; then break; fi
+      if [[ $now -ge $end_ms ]]; then duration_expired=1; break; fi
     fi
-    # If tracking existing PID, exit when it dies
     if ! pid_alive "$root_pid"; then break; fi
 
-    # Gather PID tree
-    # Collect descendants into array (compatible with bash 3.2)
-    local pids=()
+    # Gather PID tree (compatible with bash 3.2)
+    local pids=() _pid
     while IFS= read -r _pid; do
       [[ -n "$_pid" ]] && pids+=("$_pid")
     done < <(collect_descendants "$root_pid")
@@ -347,9 +560,11 @@ main() {
 
     local pid_count=${#pids[@]}
 
-    # RSS/VSZ
+    # RSS/VSZ; if all PIDs died before ps ran, stop without emitting a bogus zero row
     local rss_vsz rss_kib vsz_kib
-    rss_vsz=$(sum_ps_rss_vsz_kib "${pids[@]}") || rss_vsz="0 0"
+    if ! rss_vsz=$(sum_ps_rss_vsz_kib "${pids[@]}"); then
+      break
+    fi
     rss_kib=${rss_vsz%% *}
     vsz_kib=${rss_vsz##* }
 
@@ -357,11 +572,15 @@ main() {
     local pss_kib="" swap_kib="" phys_kib="" regions=""
     if [[ $IS_LINUX -eq 1 ]]; then
       if [[ $do_smaps -eq 1 ]]; then
-        read -r pss_kib swap_kib < <(linux_smaps_pss_swap "${pids[@]}") || { pss_kib=""; swap_kib=""; }
+        if ! read -r pss_kib swap_kib < <(linux_smaps_pss_swap "${pids[@]}"); then
+          pss_kib=""; swap_kib=""
+        fi
       fi
       regions=$(linux_mapped_regions "${pids[@]}") || regions=""
     elif [[ $IS_DARWIN -eq 1 ]]; then
-      read -r phys_kib regions < <(macos_vmmap_footprint_regions "${pids[@]}") || { phys_kib=""; regions=""; }
+      if ! IFS=, read -r phys_kib regions < <(macos_vmmap_footprint_regions "${pids[@]}"); then
+        phys_kib=""; regions=""
+      fi
     fi
 
     local ts_iso ts_ms
@@ -378,23 +597,25 @@ main() {
     # Sleep; but if duration is near, cap sleep
     if [[ $end_ms -gt 0 ]]; then
       now=$(now_ms)
-      if [[ $now -ge $end_ms ]]; then break; fi
+      if [[ $now -ge $end_ms ]]; then duration_expired=1; break; fi
       local remain_ms=$(( end_ms - now ))
-      # Convert remain to seconds and cap at interval_s
-      local remain_s
+      local remain_s sleep_s
       remain_s=$(awk -v ms="$remain_ms" 'BEGIN{printf "%.3f", (ms<0?0:ms)/1000.0}')
-      # Bash can't directly min floats; call awk
-      local sleep_s
-      sleep_s=$(awk -v a="$interval_s" -v b="$remain_s" 'BEGIN{printf "%.3f", (a<b)?a:b}')
+      sleep_s=$(awk -v a="$interval_s" -v b="$remain_s" 'BEGIN{printf "%.3f", (a+0<b+0)?a:b}')
       sleep_seconds "$sleep_s"
     else
       sleep_seconds "$interval_s"
     fi
   done
 
-  # Wait for command completion and propagate exit code
+  # Stop/wait for launched command and propagate its real exit code
   if [[ $launched -eq 1 ]]; then
-    if wait "$root_pid" 2>/dev/null; then cmd_exit=$?; else cmd_exit=0; fi
+    if [[ $duration_expired -eq 1 && $STOP_REQUESTED -eq 0 ]]; then
+      stop_launched_on_duration "$root_pid"
+    fi
+    cmd_exit=0
+    wait_for_root "$root_pid" || cmd_exit=$?
+    ROOT_PID=""
   fi
 
   # Generate chart if requested
@@ -409,4 +630,6 @@ main() {
   if [[ $launched -eq 1 ]]; then exit "$cmd_exit"; else exit 0; fi
 }
 
-main "$@"
+if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]}" == "$0" ]]; then
+  if [[ $# -gt 0 ]]; then main "$@"; else main; fi
+fi
