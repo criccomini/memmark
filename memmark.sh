@@ -89,15 +89,23 @@ parse_duration_to_ms() {
   esac
 }
 
-# Detect best numeric millisecond clock once; guards against BSD/BusyBox date printing "%3N"/"3N"
+# Some versions of uutils date drop leading zeros in %3N. Take the first
+# three digits of the full nanosecond field and reject unsupported formats.
+date_ms() {
+  local stamp
+  stamp=$("$1" +%s.%N) || return 1
+  [[ $stamp =~ ^([0-9]+)\.([0-9]{3})[0-9]{6}$ ]] || return 1
+  printf '%s%s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+}
+
 detect_now_ms_method() {
-  local d=""
-  if have_cmd gdate; then
-    d=$(gdate +%s%3N 2>/dev/null || true)
-    if [[ "$d" =~ ^[0-9]+$ ]]; then NOW_MS_METHOD="gdate"; return; fi
-  fi
-  d=$(date +%s%3N 2>/dev/null || true)
-  if [[ "$d" =~ ^[0-9]+$ ]]; then NOW_MS_METHOD="date_ms"; return; fi
+  local cmd
+  for cmd in gdate date; do
+    if have_cmd "$cmd" && date_ms "$cmd" >/dev/null 2>&1; then
+      NOW_MS_METHOD="$cmd"
+      return
+    fi
+  done
   if have_cmd python3; then NOW_MS_METHOD="python3"; return; fi
   if have_cmd python; then NOW_MS_METHOD="python"; return; fi
   if have_cmd perl; then NOW_MS_METHOD="perl"; return; fi
@@ -110,8 +118,7 @@ now_ms() {
     detect_now_ms_method
   fi
   case "$NOW_MS_METHOD" in
-    gdate)   gdate +%s%3N ;;
-    date_ms) date +%s%3N ;;
+    gdate|date) date_ms "$NOW_MS_METHOD" ;;
     python3) python3 -c 'import time; print(int(time.time()*1000))' ;;
     python)  python -c 'import time; print(int(time.time()*1000))' ;;
     perl)    perl -MTime::HiRes=time -e 'printf("%d\n", int(time()*1000))' ;;
@@ -708,7 +715,16 @@ main() {
 
   local launched=0 cmd_exit=0 duration_expired=0
   if [[ ${#cmd[@]} -gt 0 ]]; then
-    # Launch command in background with caller's original LC_ALL and default INT/QUIT dispositions
+    if (( BASH_VERSINFO[0] == 3 )); then
+      # With errexit, Bash 3.2's exec returns 1 for a missing path.
+      if [[ ${cmd[0]} == */* && ! -e ${cmd[0]} ]]; then
+        err "${cmd[0]}: No such file or directory"
+        exit 127
+      fi
+      # Without job control Bash 3.2 ignores INT/QUIT in background jobs
+      # even after trap -. Enable it only for launch so signals can be forwarded.
+      set -m
+    fi
     (
       trap - INT QUIT TERM
       if [[ $ORIG_LC_ALL_SET -eq 1 ]]; then
@@ -717,8 +733,9 @@ main() {
         unset LC_ALL
       fi
       exec "${cmd[@]}"
-    ) &
+    ) </dev/null &
     root_pid=$!
+    if (( BASH_VERSINFO[0] == 3 )); then set +m; fi
     launched=1
     log "Launched command as PID $root_pid"
   fi

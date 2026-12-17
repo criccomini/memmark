@@ -15,20 +15,21 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # macos-latest jobs have timed out waiting for hosted arm64 runners.
+        os: [ubuntu-latest, macos-26-intel]
 
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
       - name: Install optional deps (gnuplot) on Ubuntu
-        if: matrix.os == 'ubuntu-latest'
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y gnuplot || true
 
       - name: Install optional deps (gnuplot) on macOS
-        if: matrix.os == 'macos-latest'
+        if: runner.os == 'macOS'
         run: |
           brew install gnuplot || true
 

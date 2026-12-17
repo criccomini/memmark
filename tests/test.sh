@@ -55,7 +55,7 @@ check_columns_count() {
 
 check_unix_ms_monotonic() {
   local f="$1"
-  awk -F, 'NR==2{prev=$2;next} NR>2{if($2<prev){exit 1} prev=$2} END{exit 0}' "$f"
+  awk -F, 'NR>2 && $2<prev {exit 1} {prev=$2}' "$f"
 }
 
 csv_row_count() { wc -l < "$1" | awk '{print $1+0}'; }
@@ -648,14 +648,37 @@ CSV
   return 0
 }
 
+test_now_ms_leading_zeros() {
+  local d="$TESTDIR/tmp_dir_date" out
+  mkdir -p "$d"
+  # Ubuntu 26.04's uutils date drops leading zeros before truncating %3N.
+  cat > "$d/date" <<'STUB'
+#!/bin/sh
+case "$1" in
+  +%s%3N) echo "1756231800520" ;;
+  +%s.%N) echo "1756231800.052012345" ;;
+  *) exit 1 ;;
+esac
+STUB
+  chmod +x "$d/date"
+  out=$(bash -c '
+    # shellcheck disable=SC1090
+    source "$1"
+    PATH="$2"
+    now_ms
+  ' _ "$MEMMARK" "$d")
+  [[ "$out" == "1756231800052" ]] || { fail "expected 52ms past the second, got '$out'"; return 1; }
+  return 0
+}
+
 test_now_ms_bsd_date_fallback() {
   local d="$TESTDIR/tmp_dir_date"
   mkdir -p "$d"
-  # Simulate BSD/macOS/BusyBox date that prints "17562318003N" with exit 0 for +%s%3N
+  # Simulate BSD date printing an unsupported format literally with exit 0.
   cat > "$d/date" <<'STUB'
 #!/bin/sh
-if [ "${1:-}" = "+%s%3N" ]; then
-  echo "17562318003N"
+if [ "${1:-}" = "+%s.%N" ]; then
+  echo "1756231800.N"
   exit 0
 fi
 echo "1756231800"
@@ -892,6 +915,7 @@ main() {
   run_test "graph-edge-cases" test_graph_edge_cases
   run_test "chart-optional" test_chart_optional
   run_test "chart-gnuplot-escaping-and-guards" test_chart_gnuplot_escaping_and_guards
+  run_test "now-ms-leading-zeros" test_now_ms_leading_zeros
   run_test "now-ms-bsd-date-fallback" test_now_ms_bsd_date_fallback
   run_test "collect-descendants-dead-pid" test_collect_descendants_dead_pid
   run_test "macos-vmmap-parser-unit" test_macos_vmmap_parser_unit
