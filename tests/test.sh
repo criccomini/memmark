@@ -89,6 +89,7 @@ test_help() {
   out=$("$MEMMARK" --help 2>&1); ec=$?
   [[ $ec -eq 0 ]] || { fail "--help exit code=$ec"; return 1; }
   echo "$out" | grep -q "Usage:" || { fail "--help missing Usage"; return 1; }
+  [[ "$out" == *"--graph"* ]] || { fail "--help missing --graph"; return 1; }
   return 0
 }
 
@@ -223,7 +224,10 @@ p = subprocess.Popen(
     [memmark, "--interval", "5s", "--out", csv1, "--chart", png1, "--", "sleep", "30"],
     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
 )
-time.sleep(0.5)
+for _ in range(60):
+    if os.path.exists(csv1) and len(open(csv1).read().strip().splitlines()) >= 2:
+        break
+    time.sleep(0.05)
 os.killpg(p.pid, signal.SIGINT)
 p.wait(timeout=5)
 if not os.path.isfile(png1) or os.path.getsize(png1) == 0:
@@ -235,9 +239,13 @@ p2 = subprocess.Popen(
     [memmark, "--interval", "200ms", "--out", csv2, "--", "bash", "-c", 'trap "" INT TERM; sleep 30'],
     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
 )
-time.sleep(0.5)
-with open(csv2) as fh:
-    lines = fh.read().strip().splitlines()
+lines = []
+for _ in range(60):
+    if os.path.exists(csv2):
+        lines = open(csv2).read().strip().splitlines()
+        if len(lines) >= 2:
+            break
+    time.sleep(0.05)
 if len(lines) < 2:
     p2.kill(); p2.wait()
     raise SystemExit("no sample row recorded before SIGINT escalation")
@@ -333,6 +341,245 @@ test_stdout_out() {
   require_file "$f" || return 1
   check_header "$f" || { fail "stdout header mismatch"; return 1; }
   check_columns_count "$f" || { fail "stdout column count != 10"; return 1; }
+  return 0
+}
+
+test_graph_snapshot() {
+  local d="$TESTDIR/tmp_dir_graph" ec=0
+  mkdir -p "$d"
+  COLUMNS=64 LINES=24 "$MEMMARK" --graph --interval 100ms --out - -- \
+    sh -c 'sleep 0.5; exit 42' >"$d/data.csv" 2>"$d/graph" || ec=$?
+  [[ $ec -eq 42 ]] || { fail "--graph changed command exit status to $ec"; return 1; }
+  check_header "$d/data.csv" && check_columns_count "$d/data.csv" && [[ $(csv_row_count "$d/data.csv") -gt 1 ]] ||
+    { fail "--graph disrupted CSV on stdout"; return 1; }
+  [[ $(grep -c '^RSS .*peak ' "$d/graph") -eq 1 && $(grep -c '^VSZ .*peak ' "$d/graph") -eq 1 ]] ||
+    { fail "expected a single graph snapshot on stderr"; return 1; }
+  if grep -q $'\033' "$d/graph"; then fail "terminal escapes in redirected graph"; return 1; fi
+  return 0
+}
+
+test_graph_history() {
+  local out
+  # Inject a one-sample spike followed by a flat series, then scroll it out of view.
+  out=$(COLUMNS=48 LINES=24 bash -c '
+    # shellcheck disable=SC1090
+    source "$1"
+    graph_init -
+    for i in 1 2 3; do
+      rss=1024
+      if [[ $i == 2 ]]; then rss=4096; fi
+      graph_sample ",$((i*1000)),123,2,$rss,8192" "$rss" 8192
+    done
+    graph_render 1000 1
+    # The spike should have a solid interior and a fractional top edge.
+    unicode=$(GRAPH_UTF8=1 graph_render 1000 1 2>&1)
+    [[ "$unicode" == *"██"* && "$unicode" == *"▁"* && "$unicode" != *"░"* ]] ||
+      { echo "unexpected UTF-8 graph fill: $unicode"; exit 1; }
+    for ((i=4; i<=160; i++)); do
+      graph_sample ",$((i*1000)),123,2,1024,8192" 1024 8192
+    done
+    [[ ${#GRAPH_ROWS[@]} -le 120 ]]
+    graph_render 1000 1
+  ' _ "$MEMMARK" 2>&1) || { fail "graph renderer failed: $out"; return 1; }
+  [[ "$out" == *"@"* && "$out" == *"160 samples"* && "$out" == *"159.00s"* ]] ||
+    { fail "missing spike, sample count or elapsed time"; return 1; }
+  [[ $(grep -c '^RSS  1\.0 MiB .*peak 4\.0 MiB' <<<"$out") -eq 2 ]] ||
+    { fail "lost the run peak as the graph scrolled"; return 1; }
+  [[ "$out" == *"8.0 MiB +-----"* ]] || { fail "constant series should render a flat line"; return 1; }
+  return 0
+}
+
+test_graph_terminal() {
+  if ! command -v python3 >/dev/null 2>&1; then
+    skip "python3 not found"; return 0
+  fi
+  local out
+  out=$(python3 - "$MEMMARK" <<'PY' 2>&1
+import errno, fcntl, os, pty, re, struct, subprocess, sys, termios
+
+for shared in (False, True):
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 10, 32, 0, 0))
+    env = dict(os.environ, TERM="xterm-256color", LANG="en_US.UTF-8", NO_COLOR="1" if shared else "")
+    env.pop("LC_ALL", None)
+    env.pop("LC_CTYPE", None)
+    cmd = [sys.argv[1], "--graph", "--out", "-", "--interval", "100ms", "--", "sleep", "0.6"]
+    with subprocess.Popen(cmd, stdout=slave if shared else subprocess.PIPE, stderr=slave, env=env) as p:
+        os.close(slave)
+        screen = b""
+        while True:
+            try:
+                chunk = os.read(master, 4096)
+            except OSError as exc:
+                if exc.errno == errno.EIO:
+                    break
+                raise
+            if not chunk:
+                break
+            screen += chunk
+        os.close(master)
+        data, _ = p.communicate(timeout=5)
+        assert p.returncode == 0, screen
+    if shared:
+        assert b"timestamp," in screen and screen.count(b"RSS") == 1, screen
+        assert b"\033" not in screen, screen
+    else:
+        assert b"timestamp," in data and b"RSS" not in data, data
+        assert b"\033[36m" in screen and b"\033[35m" in screen, screen
+        assert b"\033[5A" in screen and screen.count(b"RSS") >= 2, screen
+        plain = re.sub(rb"\033\[[0-9;]*[A-Za-z]", b"", screen).decode()
+        assert "●" in plain and max(map(len, plain.splitlines()[1:])) < 32, plain
+PY
+  ) || { fail "terminal graph test failed: $out"; return 1; }
+  return 0
+}
+
+test_graph_edge_cases() {
+  local out
+  # 1. Empty GRAPH_ROWS produces no output; size() rounds cleanly & stays <= 10 chars;
+  #    narrow final=1 truncates within width; backward clock steps clamp to 0.00s.
+  out=$(bash -c '
+    # shellcheck disable=SC1090
+    source "$1"
+    graph_init -
+    empty=$(graph_render 1000 1 2>&1)
+    [[ -z "$empty" ]] || { echo "non-empty render on empty GRAPH_ROWS: $empty"; exit 1; }
+
+    # Boundary rounding and huge TiB/PiB labels must never exceed width (39)
+    COLUMNS=40 LINES=24
+    graph_sample ",900,1234567,10,1048575,1200000000000" 1048575 1200000000000
+    graph_sample ",950,1234567,10,1073741823,1300000000000" 1073741823 1300000000000
+    render=$(graph_render 1000 1 2>&1)
+    if [[ "$render" == *"1024.0 MiB"* || "$render" == *"1024.0 GiB"* ]]; then
+      echo "unexpected 1024.0 boundary rounding: $render"; exit 1
+    fi
+    if [[ "$render" == *"-0."* ]]; then
+      echo "negative elapsed time rendered: $render"; exit 1
+    fi
+    max_len=$(printf "%s\n" "$render" | awk "{ if (length > m) m = length } END { print m+0 }")
+    if (( max_len > 39 )); then
+      echo "line exceeded width 39 (got $max_len): $render"; exit 1
+    fi
+
+    # Narrow final=1 must never exceed width (9)
+    COLUMNS=10 LINES=10
+    narrow=$(graph_render 1000 1 2>&1)
+    max_narrow=$(printf "%s\n" "$narrow" | awk "{ if (length > m) m = length } END { print m+0 }")
+    if (( max_narrow > 9 )); then
+      echo "narrow final exceeded width 9 (got $max_narrow): $narrow"; exit 1
+    fi
+  ' _ "$MEMMARK" 2>&1) || { fail "graph unit edge cases failed: $out"; return 1; }
+
+  # 2. PTY checks: empty TERM="" disables escapes; SIGINT during graph_render does not warn or strand cursor;
+  #    SIGTERM clears stale live graph before child shutdown output.
+  if command -v python3 >/dev/null 2>&1; then
+    out=$(python3 - "$MEMMARK" <<'PY' 2>&1
+import errno, fcntl, os, pty, signal, struct, subprocess, sys, tempfile, termios, time
+
+mm = sys.argv[1]
+
+def read_pty_all(master):
+    buf = b""
+    while True:
+        try:
+            chunk = os.read(master, 4096)
+        except OSError as exc:
+            if exc.errno == errno.EIO:
+                break
+            raise
+        if not chunk:
+            break
+        buf += chunk
+    return buf
+
+# A) Explicit empty TERM="" disables live redraws and ANSI escapes
+with tempfile.TemporaryDirectory() as tmp:
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 78, 0, 0))
+    env = dict(os.environ, TERM="", LANG="en_US.UTF-8")
+    env.pop("NO_COLOR", None)
+    p = subprocess.Popen(
+        [mm, "--graph", "--interval", "100ms", "--duration", "250ms", "--out", os.path.join(tmp, "e.csv"), "--", "sleep", "2"],
+        stdout=slave, stderr=slave, env=env,
+    )
+    os.close(slave)
+    buf = read_pty_all(master)
+    os.close(master)
+    p.wait(timeout=5)
+    assert b"\x1b" not in buf, f"ANSI escapes emitted with empty TERM: {buf!r}"
+
+# B) SIGINT hitting awk during live graph_render must not print false warning and must render final graph
+with tempfile.TemporaryDirectory() as tmp:
+    real_awk = subprocess.check_output(["which", "awk"], text=True).strip()
+    wrap = os.path.join(tmp, "awk")
+    cnt = os.path.join(tmp, "cnt")
+    with open(wrap, "w") as f:
+        f.write(
+            "#!/bin/sh\n"
+            'case "$*" in\n'
+            '  *"-v live=1 -v final=0"*)\n'
+            f'    n=$(cat "{cnt}" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "{cnt}"\n'
+            '    if [ "$n" -eq 2 ]; then sleep 0.5; fi\n'
+            "    ;;\n"
+            "esac\n"
+            f'exec "{real_awk}" "$@"\n'
+        )
+    os.chmod(wrap, 0o755)
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 78, 0, 0))
+    env = dict(os.environ, PATH=tmp + ":" + os.environ["PATH"], TERM="xterm-256color", LANG="en_US.UTF-8")
+    env.pop("NO_COLOR", None)
+    p = subprocess.Popen(
+        [mm, "--graph", "--interval", "100ms", "--out", os.path.join(tmp, "s.csv"), "--", "sleep", "5"],
+        stdout=slave, stderr=slave, env=env, start_new_session=True,
+    )
+    os.close(slave)
+    for _ in range(50):
+        if os.path.exists(cnt) and open(cnt).read().strip() == "2":
+            break
+        time.sleep(0.05)
+    time.sleep(0.1)
+    os.killpg(p.pid, signal.SIGINT)
+    buf = read_pty_all(master)
+    os.close(master)
+    p.wait(timeout=5)
+    text = buf.decode(errors="replace")
+    assert "Cannot render terminal graph" not in text, f"false render warning on SIGINT: {text[-300:]!r}"
+    # Final frame must appear after clear (\033[J) and must NOT end with cursor-up (\033[...A)
+    assert "\x1b[J" in text, f"expected live graph clear on SIGINT: {text[-300:]!r}"
+    assert not text.rstrip().endswith("A"), f"cursor left parked above graph after SIGINT: {text[-120:]!r}"
+
+# C) SIGTERM clears live graph (\033[J) before child prints shutdown output
+with tempfile.TemporaryDirectory() as tmp:
+    master, slave = pty.openpty()
+    fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 78, 0, 0))
+    env = dict(os.environ, TERM="xterm-256color", LANG="en_US.UTF-8")
+    env.pop("NO_COLOR", None)
+    csv_t = os.path.join(tmp, "t.csv")
+    child = 'trap "echo clean_shutdown_1; echo clean_shutdown_2; exit 0" TERM; sleep 10'
+    p = subprocess.Popen(
+        [mm, "--graph", "--interval", "150ms", "--out", csv_t, "--", "sh", "-c", child],
+        stdout=slave, stderr=slave, env=env, start_new_session=True,
+    )
+    os.close(slave)
+    for _ in range(60):
+        if os.path.exists(csv_t) and len(open(csv_t).read().strip().splitlines()) >= 2:
+            break
+        time.sleep(0.05)
+    time.sleep(0.15)
+    p.send_signal(signal.SIGTERM)
+    buf = read_pty_all(master)
+    os.close(master)
+    p.wait(timeout=5)
+    text = buf.decode(errors="replace")
+    clear_idx = text.find("\x1b[J")
+    msg_idx = text.find("clean_shutdown_1")
+    assert clear_idx != -1 and msg_idx != -1 and clear_idx < msg_idx, (
+        f"expected \\033[J before child shutdown logs: {text[max(0, msg_idx-80):msg_idx+120]!r}"
+    )
+PY
+    ) || { fail "graph PTY edge cases failed: $out"; return 1; }
+  fi
   return 0
 }
 
@@ -639,6 +886,10 @@ main() {
   run_test "attach-mode" test_attach_mode_basic
   run_test "attach-zombie-rejected" test_attach_zombie_rejected
   run_test "stdout-out" test_stdout_out
+  run_test "graph-snapshot" test_graph_snapshot
+  run_test "graph-history" test_graph_history
+  run_test "graph-terminal" test_graph_terminal
+  run_test "graph-edge-cases" test_graph_edge_cases
   run_test "chart-optional" test_chart_optional
   run_test "chart-gnuplot-escaping-and-guards" test_chart_gnuplot_escaping_and_guards
   run_test "now-ms-bsd-date-fallback" test_now_ms_bsd_date_fallback

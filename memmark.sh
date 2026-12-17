@@ -21,6 +21,8 @@ STOP_REQUESTED=0
 INT_COUNT=0
 SLEEP_PID=""
 NOW_MS_METHOD=""
+GRAPH_LIVE=0
+GRAPH_DRAWN=0
 
 VERSION="0.1.0"
 
@@ -37,6 +39,7 @@ Options:
   --interval <DUR>      Sampling interval (e.g., 200ms, 1s, 2m). Default: 1s.
   --duration <DUR>      Maximum duration to run (e.g., 30s, 5m). Default: until target exits.
   --out <PATH>          CSV output path. Use - for stdout. Default: memmark.csv
+  --graph               Draw live RSS and VSZ graphs on stderr (one snapshot when redirected).
   --smaps               Linux: enable PSS/swap via /proc/<pid>/smaps (higher overhead; off by default).
   --chart <PNG>         If set and gnuplot is available, generate chart to given PNG path.
   -h, --help            Show this help.
@@ -250,11 +253,20 @@ interrupt_sleep() {
   fi
 }
 
+# shellcheck disable=SC2329 # invoked indirectly via INT/TERM traps
+graph_clear_live() {
+  if [[ ${GRAPH_LIVE:-0} -eq 1 && ${GRAPH_DRAWN:-0} -eq 1 ]]; then
+    printf '\033[J' >&2
+    GRAPH_DRAWN=0
+  fi
+}
+
 # shellcheck disable=SC2329 # invoked via trap on_sigint INT
 on_sigint() {
   STOP_REQUESTED=1
   INT_COUNT=$((INT_COUNT+1))
   interrupt_sleep
+  graph_clear_live
   # Only forward to launched commands; do not kill attached PIDs we didn't start.
   if [[ $LAUNCHED -eq 1 && -n "$ROOT_PID" ]]; then
     local sig="INT"
@@ -267,6 +279,7 @@ on_sigint() {
 on_sigterm() {
   STOP_REQUESTED=1
   interrupt_sleep
+  graph_clear_live
   if [[ $LAUNCHED -eq 1 && -n "$ROOT_PID" ]]; then
     signal_tree TERM "$ROOT_PID"
   fi
@@ -360,6 +373,184 @@ append_csv_row() {
     echo "$row"
   else
     echo "$row" >>"$path"
+  fi
+}
+
+# Keep a bounded window even when CSV goes to stdout. Peaks cover the entire run.
+graph_init() {
+  GRAPH_ROWS=()
+  GRAPH_LIMIT=120
+  GRAPH_SIZE=""
+  GRAPH_COUNT=0
+  GRAPH_RSS_PEAK=0
+  GRAPH_VSZ_PEAK=0
+  GRAPH_LIVE=0
+  GRAPH_DRAWN=0
+  GRAPH_COLOR=0
+  GRAPH_UTF8=0
+  case "${ORIG_LC_ALL:-${LC_CTYPE:-${LANG:-}}}" in
+    *[Uu][Tt][Ff]*8*) GRAPH_UTF8=1 ;;
+  esac
+  if [[ -t 2 && -n ${TERM:-} && ${TERM} != dumb ]]; then
+    if [[ -z ${NO_COLOR:-} ]]; then GRAPH_COLOR=1; fi
+    # Do not redraw over CSV rows sharing the screen.
+    if [[ $1 != - || ! -t 1 ]]; then GRAPH_LIVE=1; fi
+  fi
+}
+
+graph_sample() {
+  local row="$1" rss="${2:-0}" vsz="${3:-0}"
+  [[ $rss =~ ^[0-9]+$ ]] || rss=0
+  [[ $vsz =~ ^[0-9]+$ ]] || vsz=0
+  GRAPH_ROWS+=("$row")
+  if (( ${#GRAPH_ROWS[@]} > GRAPH_LIMIT )); then
+    GRAPH_ROWS=("${GRAPH_ROWS[@]:1}")
+  fi
+  GRAPH_COUNT=$((GRAPH_COUNT + 1))
+  if (( rss > GRAPH_RSS_PEAK )); then GRAPH_RSS_PEAK=$rss; fi
+  if (( vsz > GRAPH_VSZ_PEAK )); then GRAPH_VSZ_PEAK=$vsz; fi
+}
+
+graph_render() {
+  (( GRAPH_COUNT > 0 && ${#GRAPH_ROWS[@]} > 0 )) || return 0
+  local start_ms="$1" final="$2" cols=${COLUMNS:-80} lines=${LINES:-24} size="" resolved width height
+  if [[ -t 2 ]]; then
+    size=$(stty size <&2 2>/dev/null || true)
+    if [[ $size =~ ^([1-9][0-9]*)[[:space:]]+([1-9][0-9]*)$ ]]; then
+      lines=${BASH_REMATCH[1]}
+      cols=${BASH_REMATCH[2]}
+    fi
+  fi
+  [[ $cols =~ ^[1-9][0-9]{0,3}$ ]] || cols=80
+  [[ $lines =~ ^[1-9][0-9]{0,3}$ ]] || lines=24
+  resolved="${lines} ${cols}"
+  # A resize can leave wrapped rows below the new frame.
+  if [[ $GRAPH_LIVE -eq 1 && -n $GRAPH_SIZE && $GRAPH_SIZE != "$resolved" ]]; then
+    graph_clear_live
+  fi
+  GRAPH_SIZE=$resolved
+  if (( !final && (lines < 6 || cols < 19) )); then return 0; fi
+  # Leave the last column free to prevent wrapping. Allow eight lines for labels
+  # and spacing plus one for the cursor below the graph.
+  width=$((cols > GRAPH_LIMIT ? GRAPH_LIMIT - 1 : cols - 1))
+  if (( width < 1 )); then width=1; fi
+  height=$((lines >= 19 ? 5 : (lines - 9) / 2))
+  if (( width < 36 || height < 2 )); then height=1; fi
+
+  printf '%s\n' "${GRAPH_ROWS[@]}" | awk -F, \
+    -v width="$width" -v height="$height" -v start="$start_ms" \
+    -v count="$GRAPH_COUNT" -v rss_peak="$GRAPH_RSS_PEAK" -v vsz_peak="$GRAPH_VSZ_PEAK" \
+    -v live="$GRAPH_LIVE" -v final="$final" -v color="$GRAPH_COLOR" -v utf8="$GRAPH_UTF8" '
+    BEGIN {
+      # Split on spaces, not bytes: memmark runs awk in the C locale.
+      split(utf8 ? "▁ ▂ ▃ ▄ ▅ ▆ ▇ █" : ". : - = + * # @", block, " ")
+      fill = utf8 ? block[8] : ":"
+      bar = utf8 ? "│" : "|"
+      tick = utf8 ? "┤" : "+"
+      dash = utf8 ? "─" : "-"
+      compact = (height == 1)
+      w = compact ? width : width - 12
+      if (color) {
+        reset = "\033[0m"; bold = "\033[1m"; dim = "\033[2m"
+        cyan = "\033[36m"; violet = "\033[35m"
+      }
+    }
+    function size(k,    v) {
+      # Keep formatted sizes <= 10 chars and avoid rounding to 1024.0 in the lower unit.
+      if (k < 1024) return sprintf("%.0f KiB", k)
+      v = k / 1024
+      if (v < 1023.95) return sprintf("%.1f MiB", v)
+      v = k / 1048576
+      if (v < 1023.95) return sprintf("%.1f GiB", v)
+      v = k / 1073741824
+      if (v < 99.995) return sprintf("%.2f TiB", v)
+      if (v < 1023.95) return sprintf("%.1f TiB", v)
+      return sprintf("%.1f PiB", k / 1099511627776)
+    }
+    function ends(left, right, span,    gap) {
+      if (span <= 0) return ""
+      if (left == "") return length(right) <= span ? sprintf("%*s", span, right) : substr(right, 1, span)
+      gap = span - length(left) - length(right)
+      if (gap > 0) return left sprintf("%*s", gap, "") right
+      return length(left) <= span ? left : substr(left, 1, span)
+    }
+    function line(s) {
+      frame = frame s (live ? "\033[K" : "") "\n"
+      nlines++
+    }
+    function plot(name, v, peak, ink,    lo,hi,i,x,y,h,level,label,row,cell) {
+      lo = hi = v[first]
+      for (i=first+1; i<=NR; i++) {
+        if (v[i] < lo) lo = v[i]
+        if (v[i] > hi) hi = v[i]
+      }
+      if (!compact) line("")
+      line(ink bold ends(name "  " size(v[NR]), "peak " size(peak), width) reset)
+      # Interpolate between samples at eight vertical levels per cell.
+      for (i=first+1; hi != lo && i<=NR; i++) {
+        for (x=col[i-1]; x<=col[i]; x++) {
+          h = v[i-1] + (v[i]-v[i-1])*(x-col[i-1])/(col[i]-col[i-1])
+          level[x] = 1 + int((h-lo)/(hi-lo)*(height*8-1) + 0.5)
+        }
+      }
+      for (y=height; y>=1; y--) {
+        label = ""
+        if (hi == lo && y == int((height+1)/2)) label = size(lo)
+        if (hi != lo && y == height) label = size(hi)
+        if (hi != lo && y == 1) label = size(lo)
+        row = ""
+        for (x=0; x<w; x++) {
+          h = level[x] - (y-1)*8
+          if (hi == lo) {
+            cell = label == "" ? " " : dash
+            if (first == NR) cell = label != "" && x == w-1 ? (utf8 ? "●" : "*") : " "
+          } else cell = h <= 0 ? " " : (h > 8 ? fill : block[h])
+          row = row cell
+        }
+        row = ink row reset
+        if (!compact) row = dim sprintf("%10s ", label) (label == "" ? bar : tick) reset row
+        line(row)
+      }
+    }
+    { ms[NR] = ($2 >= start ? $2 - start : 0); rss[NR] = $5+0; vsz[NR] = $6+0 }
+    END {
+      first = NR > w ? NR-w+1 : 1
+      # Give each sample its own column so a brief spike never disappears.
+      col[first] = 0
+      span = ms[NR] - ms[first]
+      for (i=first+1; i<=NR; i++) {
+        t = span > 0 ? (ms[i]-ms[first])/span : (i-first)/(NR-first)
+        x = int(t*(w-1) + 0.5)
+        if (x <= col[i-1]) x = col[i-1]+1
+        if (x > w-1-(NR-i)) x = w-1-(NR-i)
+        col[i] = x
+      }
+      if (!compact) {
+        line(bold ends("PID " $3 "   " $4 ($4 == 1 ? " process" : " processes"),
+                       count (count == 1 ? " sample" : " samples"), width) reset)
+      }
+      plot("RSS", rss, rss_peak, cyan)
+      plot("VSZ", vsz, vsz_peak, violet)
+      if (!compact) {
+        axis = utf8 ? "╰" : "+"
+        for (i=0; i<w; i++) axis = axis dash
+        line(dim "           " axis reset)
+        line(dim "            " ends(first == NR ? "" : sprintf("%.2fs", ms[first]/1000),
+                                   sprintf("%.2fs", ms[NR]/1000), w) reset)
+      }
+      # Leave the cursor above the plots between frames. Output from the
+      # command can then advance the cursor without being erased on redraw.
+      if (live) printf "\033[K\n"
+      printf "%s", frame
+      if (live && !final) printf "\033[%dA", nlines+1
+    }
+  ' >&2 || return $?
+  if [[ $GRAPH_LIVE -eq 1 ]]; then
+    if [[ $final -eq 1 ]]; then
+      GRAPH_DRAWN=0
+    else
+      GRAPH_DRAWN=1
+    fi
   fi
 }
 
@@ -476,6 +667,7 @@ stop_launched_on_duration() {
 
 main() {
   local root_pid="" pid_set=0 out_path="memmark.csv" interval_ms=1000 duration_ms=0 duration_set=0 do_smaps=0 chart_path="" chart_set=0
+  local graph=0
   local -a cmd=()
 
   while [[ $# -gt 0 ]]; do
@@ -484,6 +676,7 @@ main() {
       --interval)  require_opt_arg "$1" "$#"; interval_ms=$(parse_duration_to_ms "$2"); shift 2 ;;
       --duration)  require_opt_arg "$1" "$#"; duration_ms=$(parse_duration_to_ms "$2"); duration_set=1; shift 2 ;;
       --out)       require_opt_arg "$1" "$#"; out_path="$2"; shift 2 ;;
+      --graph)     graph=1; shift ;;
       --smaps)     do_smaps=1; shift ;;
       --chart)     require_opt_arg "$1" "$#"; chart_path="$2"; chart_set=1; shift 2 ;;
       -h|--help)   usage; exit 0 ;;
@@ -507,6 +700,7 @@ main() {
 
   # Initialize output CSV before launching any child so failures never orphan a background command
   write_header_if_needed "$out_path"
+  if [[ $graph -eq 1 ]]; then graph_init "$out_path"; fi
 
   # Install traps before launch so signals are handled immediately
   trap on_sigint INT
@@ -593,6 +787,17 @@ main() {
       "${rss_kib:-}" "${vsz_kib:-}" "${swap_kib:-}" "${pss_kib:-}" "${phys_kib:-}" "${regions:-}")
 
     append_csv_row "$out_path" "$row"
+    if [[ $graph -eq 1 ]]; then
+      graph_sample "$row" "$rss_kib" "$vsz_kib"
+      if [[ $GRAPH_LIVE -eq 1 ]] && ! graph_render "$start_ms" 0; then
+        if [[ $STOP_REQUESTED -eq 1 ]]; then
+          break
+        fi
+        graph_clear_live
+        warn "Cannot render terminal graph"
+        graph=0
+      fi
+    fi
 
     # Sleep; but if duration is near, cap sleep
     if [[ $end_ms -gt 0 ]]; then
@@ -611,11 +816,23 @@ main() {
   # Stop/wait for launched command and propagate its real exit code
   if [[ $launched -eq 1 ]]; then
     if [[ $duration_expired -eq 1 && $STOP_REQUESTED -eq 0 ]]; then
+      graph_clear_live
       stop_launched_on_duration "$root_pid"
     fi
     cmd_exit=0
     wait_for_root "$root_pid" || cmd_exit=$?
     ROOT_PID=""
+  fi
+
+  if [[ $graph -eq 1 ]]; then
+    if [[ $GRAPH_COUNT -gt 0 ]]; then
+      if ! graph_render "$start_ms" 1; then
+        graph_clear_live
+        warn "Cannot render terminal graph"
+      fi
+    else
+      log "No samples to plot"
+    fi
   fi
 
   # Generate chart if requested

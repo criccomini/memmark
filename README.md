@@ -5,6 +5,7 @@ Single-file Bash tool to sample memory usage of a target process and its entire 
 ## Features
 
 - CSV output of memory usage over time
+- Live terminal graphs of resident and virtual memory
 - Accepts a PID to attach to, or a command to launch and track
 - Aggregates memory across all child processes (recursively)
 - Portable: macOS and Linux (graceful fallbacks per-OS)
@@ -62,6 +63,7 @@ Notes:
 - `--interval <DURATION>`: Sampling interval (e.g., `200ms`, `1s`, `2m`). Default: `1s`.
 - `--duration <DURATION>`: Maximum duration to run. Default: run until target exits.
 - `--out <PATH>`: CSV output path. Use `-` for stdout. Default: `memmark.csv` in CWD.
+- `--graph`: Draw live RSS and VSZ graphs on stderr. CSV output stays the same.
 - `--smaps`: On Linux, parse `/proc/<pid>/smaps` to collect PSS and swap (higher overhead; disabled by default).
 - `--chart <PATH>`: If set and gnuplot is available, render a PNG chart to this path.
 
@@ -86,7 +88,20 @@ timestamp,unix_ms,root_pid,pid_count,rss_kib,vsz_kib,swap_kib,pss_kib,phys_footp
 2025-08-26T18:10:01Z,1756231801000,12345,4,84567,541200,1300,77000,,431
 ```
 
-## Charts (optional)
+## Terminal graphs
+
+Use `--graph` to watch a command or an existing process in the terminal. The graphs work without gnuplot.
+
+```sh
+memmark --graph --interval 250ms -- python train.py
+memmark --graph --pid 12345 --out - > run.csv
+```
+
+Each graph shows the latest value and the peak since sampling began. RSS and VSZ use separate scales so changes in resident memory stay visible even when virtual memory is much larger. The window scrolls as it fills. The times below it are seconds since sampling began.
+
+The graphs update in place on stderr. Redirecting stderr, using a dumb terminal, or printing CSV directly to the terminal with `--out -` produces one final snapshot instead. Narrow terminals get compact graphs. Set `NO_COLOR=1` to disable color.
+
+## PNG charts (optional)
 
 If `gnuplot` is installed and `--chart <png>` is provided, memmark will generate a time series chart using the CSV it produced.
 - By default, it renders RSS, VSZ, and (if present) SWAP as lines.
