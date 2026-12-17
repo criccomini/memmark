@@ -28,10 +28,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y gnuplot || true
 
-      - name: Install optional deps (gnuplot) on macOS
+      # Homebrew no longer provides Intel bottles. Use a prebuilt gnuplot.
+      - name: Install optional gnuplot on macOS
         if: runner.os == 'macOS'
-        run: |
-          brew install gnuplot || true
+        uses: prefix-dev/setup-pixi@9936258fee697aff89b3fed6ca1f80a382ef694e # v0.11.3
+        continue-on-error: true
+        with:
+          run-install: false
+          global-environments: gnuplot
 
       - name: Run tests
         shell: bash
