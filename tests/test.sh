@@ -749,7 +749,8 @@ test_macos_vmmap_parser_unit() {
   local d="$TESTDIR/tmp_dir_vmmap"
   mkdir -p "$d"
 
-  # 1. Normal vmmap -summary: Writable regions size (98.3M) must NOT be misparsed as region count (42)
+  # 1. Normal vmmap -summary: Writable regions size (98.3M) must NOT be misparsed as region count (42),
+  #    and an inline "(see MALLOC ZONE table below)" note must NOT terminate the REGION TYPE table.
   cat > "$d/vmmap" <<'STUB'
 #!/usr/bin/env bash
 cat <<'OUT'
@@ -763,11 +764,18 @@ Writable regions: Total=98.3M written=128K(0%) resident=256K(0%) swapped_out=0K(
                                  VIRTUAL RESIDENT    DIRTY  SWAPPED VOLATILE   NONVOL    EMPTY   REGION
 REGION TYPE                         SIZE     SIZE     SIZE     SIZE     SIZE     SIZE     SIZE    COUNT (non-coalesced)
 ===========                      ======= ========    =====  ======= ========   ======    =====   ======
+MALLOC                             512.0M      40K      40K       0K       0K       0K       0K        1  (see MALLOC ZONE table below)
 Stack                               8.0M      16K      16K       0K       0K       0K       0K        1
-__TEXT                            528.0M   123.4M       0K       0K       0K       0K       0K       41
+__TEXT                            528.0M   123.4M       0K       0K       0K       0K       0K       40
 ===========                      ======= ========    =====  ======= ========   ======    =====   ======
 TOTAL                             391.1G    1024K     256K       0K       0K       0K       0K       42
 TOTAL, minus reserved VM space    391.1G    1024K     256K       0K       0K       0K       0K       42
+
+MALLOC ZONE                         SIZE    ALLOC      MAX   ALLOCATION
+===========                      ======= ========    =====   ==========
+DefaultMallocZone                 512.0M      40K      40K            3
+===========                      ======= ========    =====   ==========
+TOTAL                             512.0M      40K      40K            3
 OUT
 STUB
   chmod +x "$d/vmmap"
@@ -812,10 +820,10 @@ STUB
   ' _ "$MEMMARK")
   [[ "$res" == "," ]] || { fail "failing vmmap expected ',', got '$res'"; return 1; }
 
-  # 4. Comma-formatted region counts are parsed cleanly
+  # 4. Comma-formatted region counts and trailing spaces are parsed cleanly
   cat > "$d/vmmap" <<'STUB'
 #!/usr/bin/env bash
-printf 'Physical footprint: 1.5M\nREGION TYPE SIZE COUNT\nTOTAL 100M 1,234\n'
+printf 'Physical footprint: 1.5M\nREGION TYPE SIZE COUNT \nTOTAL 100M 1,234 \n'
 STUB
   chmod +x "$d/vmmap"
 

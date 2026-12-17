@@ -327,10 +327,10 @@ macos_vmmap_footprint_regions() {
             if (kib >= 0) { pf = kib; got_pf = 1 }
           }
         }
-        if ($0 ~ /REGION[[:space:]]+TYPE/) {
+        if ($0 ~ /^[[:space:]]*REGION[[:space:]]+TYPE([[:space:]]|$)/) {
           in_region_table = 1
         }
-        if ($0 ~ /MALLOC[[:space:]]+ZONE/) {
+        if ($0 ~ /^[[:space:]]*MALLOC[[:space:]]+ZONE([[:space:]]|$)/) {
           seen_malloc = 1
           in_region_table = 0
         }
