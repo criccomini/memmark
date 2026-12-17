@@ -335,10 +335,14 @@ macos_vmmap_footprint_regions() {
           in_region_table = 0
         }
         # Match the TOTAL row of the REGION TYPE table (COUNT is the final numeric column)
-        if (!got_reg && (in_region_table || !seen_malloc) && $1 == "TOTAL" && NF >= 2 && $NF ~ /^[0-9]+$/) {
-          reg = $NF + 0
-          got_reg = 1
-          in_region_table = 0
+        if (!got_reg && (in_region_table || !seen_malloc) && $1 == "TOTAL" && NF >= 2 && $NF ~ /^[0-9,]+$/) {
+          cnt = $NF
+          gsub(/,/, "", cnt)
+          if (cnt ~ /^[0-9]+$/) {
+            reg = cnt + 0
+            got_reg = 1
+            in_region_table = 0
+          }
         }
       }
       END {

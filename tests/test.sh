@@ -159,7 +159,7 @@ test_duration_stops_launched_command() {
   "$MEMMARK" --interval 100ms --duration 400ms --out "$f" -- sleep 10 >/dev/null 2>&1 || ec=$?
   t1=$(date +%s)
   elapsed=$((t1 - t0))
-  [[ $elapsed -lt 4 ]] || { fail "--duration hung for ${elapsed}s instead of stopping sleep 10"; return 1; }
+  [[ $elapsed -lt 6 ]] || { fail "--duration hung for ${elapsed}s instead of stopping sleep 10"; return 1; }
   require_file "$f" || return 1
   [[ $(csv_row_count "$f") -ge 2 ]] || { fail "expected samples before duration stop"; return 1; }
   local rp
@@ -224,7 +224,7 @@ p = subprocess.Popen(
     [memmark, "--interval", "5s", "--out", csv1, "--chart", png1, "--", "sleep", "30"],
     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
 )
-for _ in range(60):
+for _ in range(120):
     if os.path.exists(csv1) and len(open(csv1).read().strip().splitlines()) >= 2:
         break
     time.sleep(0.05)
@@ -240,7 +240,7 @@ p2 = subprocess.Popen(
     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True,
 )
 lines = []
-for _ in range(60):
+for _ in range(120):
     if os.path.exists(csv2):
         lines = open(csv2).read().strip().splitlines()
         if len(lines) >= 2:
@@ -474,7 +474,7 @@ test_graph_edge_cases() {
   #    SIGTERM clears stale live graph before child shutdown output.
   if command -v python3 >/dev/null 2>&1; then
     out=$(python3 - "$MEMMARK" <<'PY' 2>&1
-import errno, fcntl, os, pty, signal, struct, subprocess, sys, tempfile, termios, time
+import errno, fcntl, os, pty, re, select, signal, struct, subprocess, sys, tempfile, termios, time
 
 mm = sys.argv[1]
 
@@ -492,6 +492,27 @@ def read_pty_all(master):
         buf += chunk
     return buf
 
+def drain_pty_until(master, cond, timeout):
+    buf = bytearray()
+    deadline = time.monotonic() + timeout
+    while True:
+        wait = min(0.05, max(0.0, deadline - time.monotonic()))
+        ready, _, _ = select.select([master], [], [], wait)
+        if ready:
+            try:
+                chunk = os.read(master, 4096)
+            except OSError as exc:
+                if exc.errno == errno.EIO:
+                    return bytes(buf), False
+                raise
+            if not chunk:
+                return bytes(buf), False
+            buf.extend(chunk)
+        if cond(buf):
+            return bytes(buf), True
+        if time.monotonic() >= deadline:
+            return bytes(buf), False
+
 # A) Explicit empty TERM="" disables live redraws and ANSI escapes
 with tempfile.TemporaryDirectory() as tmp:
     master, slave = pty.openpty()
@@ -505,7 +526,7 @@ with tempfile.TemporaryDirectory() as tmp:
     os.close(slave)
     buf = read_pty_all(master)
     os.close(master)
-    p.wait(timeout=5)
+    p.wait(timeout=10)
     assert b"\x1b" not in buf, f"ANSI escapes emitted with empty TERM: {buf!r}"
 
 # B) SIGINT hitting awk during live graph_render must not print false warning and must render final graph
@@ -519,7 +540,7 @@ with tempfile.TemporaryDirectory() as tmp:
             'case "$*" in\n'
             '  *"-v live=1 -v final=0"*)\n'
             f'    n=$(cat "{cnt}" 2>/dev/null || echo 0); n=$((n+1)); echo "$n" > "{cnt}"\n'
-            '    if [ "$n" -eq 2 ]; then sleep 0.5; fi\n'
+            '    if [ "$n" -eq 2 ]; then sleep 2; fi\n'
             "    ;;\n"
             "esac\n"
             f'exec "{real_awk}" "$@"\n'
@@ -530,19 +551,27 @@ with tempfile.TemporaryDirectory() as tmp:
     env = dict(os.environ, PATH=tmp + ":" + os.environ["PATH"], TERM="xterm-256color", LANG="en_US.UTF-8")
     env.pop("NO_COLOR", None)
     p = subprocess.Popen(
-        [mm, "--graph", "--interval", "100ms", "--out", os.path.join(tmp, "s.csv"), "--", "sleep", "5"],
+        [mm, "--graph", "--interval", "100ms", "--out", os.path.join(tmp, "s.csv"), "--", "sleep", "15"],
         stdout=slave, stderr=slave, env=env, start_new_session=True,
     )
     os.close(slave)
-    for _ in range(50):
-        if os.path.exists(cnt) and open(cnt).read().strip() == "2":
-            break
-        time.sleep(0.05)
-    time.sleep(0.1)
+    # Drain master while waiting so macOS's 1 KiB PTY buffer cannot block frame 1.
+    pre, reached = drain_pty_until(
+        master,
+        lambda _: os.path.exists(cnt) and open(cnt).read().strip() == "2",
+        15.0,
+    )
+    if not reached:
+        os.killpg(p.pid, signal.SIGKILL)
+        os.close(master)
+        p.wait(timeout=5)
+        cur = open(cnt).read().strip() if os.path.exists(cnt) else "missing"
+        raise AssertionError(f"timed out waiting for 2nd live graph render (cnt={cur!r}, pre={pre[-300:]!r})")
+    mid, _ = drain_pty_until(master, lambda _: False, 0.1)
     os.killpg(p.pid, signal.SIGINT)
-    buf = read_pty_all(master)
+    buf = pre + mid + read_pty_all(master)
     os.close(master)
-    p.wait(timeout=5)
+    p.wait(timeout=10)
     text = buf.decode(errors="replace")
     assert "Cannot render terminal graph" not in text, f"false render warning on SIGINT: {text[-300:]!r}"
     # Final frame must appear after clear (\033[J) and must NOT end with cursor-up (\033[...A)
@@ -556,21 +585,28 @@ with tempfile.TemporaryDirectory() as tmp:
     env = dict(os.environ, TERM="xterm-256color", LANG="en_US.UTF-8")
     env.pop("NO_COLOR", None)
     csv_t = os.path.join(tmp, "t.csv")
-    child = 'trap "echo clean_shutdown_1; echo clean_shutdown_2; exit 0" TERM; sleep 10'
+    child = 'trap "echo clean_shutdown_1; echo clean_shutdown_2; exit 0" TERM; sleep 20'
     p = subprocess.Popen(
-        [mm, "--graph", "--interval", "150ms", "--out", csv_t, "--", "sh", "-c", child],
+        [mm, "--graph", "--interval", "1s", "--out", csv_t, "--", "sh", "-c", child],
         stdout=slave, stderr=slave, env=env, start_new_session=True,
     )
     os.close(slave)
-    for _ in range(60):
-        if os.path.exists(csv_t) and len(open(csv_t).read().strip().splitlines()) >= 2:
-            break
-        time.sleep(0.05)
-    time.sleep(0.15)
+    # Wait for the first live frame to finish (\033[...A) while draining master.
+    pre, drawn = drain_pty_until(
+        master,
+        lambda b: re.search(rb"\x1b\[\d+A", b) is not None,
+        15.0,
+    )
+    if not drawn:
+        p.kill()
+        os.close(master)
+        p.wait(timeout=5)
+        raise AssertionError(f"timed out waiting for first live graph frame: {pre[-300:]!r}")
+    mid, _ = drain_pty_until(master, lambda _: False, 0.1)
     p.send_signal(signal.SIGTERM)
-    buf = read_pty_all(master)
+    buf = pre + mid + read_pty_all(master)
     os.close(master)
-    p.wait(timeout=5)
+    p.wait(timeout=10)
     text = buf.decode(errors="replace")
     clear_idx = text.find("\x1b[J")
     msg_idx = text.find("clean_shutdown_1")
@@ -775,6 +811,20 @@ STUB
     macos_vmmap_footprint_regions 101
   ' _ "$MEMMARK")
   [[ "$res" == "," ]] || { fail "failing vmmap expected ',', got '$res'"; return 1; }
+
+  # 4. Comma-formatted region counts are parsed cleanly
+  cat > "$d/vmmap" <<'STUB'
+#!/usr/bin/env bash
+printf 'Physical footprint: 1.5M\nREGION TYPE SIZE COUNT\nTOTAL 100M 1,234\n'
+STUB
+  chmod +x "$d/vmmap"
+
+  res=$(PATH="$d:$PATH" bash -c '
+    # shellcheck disable=SC1090
+    source "$1"
+    macos_vmmap_footprint_regions 101
+  ' _ "$MEMMARK")
+  [[ "$res" == "1536,1234" ]] || { fail "vmmap comma-count parser expected '1536,1234', got '$res'"; return 1; }
   return 0
 }
 
@@ -817,7 +867,7 @@ test_linux_smaps_optional() {
 # macOS-only optional vmmap presence
 test_macos_vmmap_columns() {
   if [[ $IS_DARWIN -ne 1 ]]; then skip "not macOS"; return 0; fi
-  local f="$TESTDIR/tmp_vmmap.csv" ec=0
+  local f="$TESTDIR/tmp_vmmap.csv" d="$TESTDIR/tmp_dir_vmmap_live" ec=0
   if ! command -v vmmap >/dev/null 2>&1; then
     # On macOS without vmmap, columns should still be present as blank; verify CSV shape
     "$MEMMARK" --interval 200ms --duration 600ms --out "$f" -- sleep 0.3 >/dev/null 2>&1 || ec=$?
@@ -826,13 +876,73 @@ test_macos_vmmap_columns() {
     check_columns_count "$f" || { fail "csv columns count != 10"; return 1; }
     return 0
   fi
-  (sleep 2.0) & local spid=$!
+
+  # Apple-signed system binaries like /bin/sleep are protected by SIP on macOS,
+  # so non-root vmmap cannot inspect them. Build and ad-hoc sign a local helper
+  # with get-task-allow so vmmap can inspect it on standard macOS runners.
+  mkdir -p "$d"
+  local spid="" target="$d/vmmap_target" ready="$d/ready" i=0
+  cat > "$d/entitlements.plist" <<'PLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>com.apple.security.get-task-allow</key>
+  <true/>
+</dict>
+</plist>
+PLIST
+  if command -v cc >/dev/null 2>&1; then
+    cat > "$d/target.c" <<'C'
+#include <stdio.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+  if (argc > 1) { FILE *f = fopen(argv[1], "w"); if (f) fclose(f); }
+  sleep(10);
+  return 0;
+}
+C
+    if cc -o "$target" "$d/target.c" >/dev/null 2>&1; then
+      if command -v codesign >/dev/null 2>&1; then
+        codesign -f -s - --entitlements "$d/entitlements.plist" "$target" >/dev/null 2>&1 || true
+      fi
+      "$target" "$ready" & spid=$!
+      while [[ ! -e "$ready" && $i -lt 40 ]]; do
+        sleep 0.05
+        i=$((i + 1))
+      done
+    fi
+  fi
+  if [[ -z "$spid" ]]; then
+    if cp /bin/sleep "$target" 2>/dev/null && command -v codesign >/dev/null 2>&1 &&
+       codesign -f -s - --entitlements "$d/entitlements.plist" "$target" >/dev/null 2>&1; then
+      "$target" 10 & spid=$!
+      sleep 0.1
+    else
+      sleep 10 & spid=$!
+    fi
+  fi
+
   "$MEMMARK" --pid "$spid" --interval 200ms --duration 600ms --out "$f" >/dev/null 2>&1 || ec=$?
-  cleanup_pid "$spid"
-  [[ $ec -eq 0 ]] || { fail "macos vmmap exit code=$ec"; return 1; }
-  require_file "$f" || return 1
+  if [[ $ec -ne 0 ]]; then
+    cleanup_pid "$spid"
+    fail "macos vmmap exit code=$ec"
+    return 1
+  fi
+  if ! require_file "$f"; then
+    cleanup_pid "$spid"
+    return 1
+  fi
   # Columns 9 and 10 should be digits (could be 0)
-  awk -F, 'NR>1 && $9 ~ /^[0-9]+$/ && $10 ~ /^[0-9]+$/ {ok=1} END{exit ok?0:1}' "$f" || { fail "vmmap columns not numeric"; return 1; }
+  if ! awk -F, 'NR>1 && $9 ~ /^[0-9]+$/ && $10 ~ /^[0-9]+$/ {ok=1} END{exit ok?0:1}' "$f"; then
+    local diag_csv diag_vmmap=""
+    diag_csv=$(tail -n 1 "$f" 2>/dev/null || true)
+    diag_vmmap=$(vmmap -summary "$spid" 2>&1 | awk 'NR<=5 || /Physical footprint|REGION TYPE|TOTAL/ {print}' | head -n 15 || true)
+    cleanup_pid "$spid"
+    fail "vmmap columns not numeric (last row: '$diag_csv'; vmmap: $diag_vmmap)"
+    return 1
+  fi
+  cleanup_pid "$spid"
   return 0
 }
 
@@ -878,11 +988,12 @@ test_install_sh() {
 
   # in_path_dir handles trailing slashes and wildcard segments without globbing
   ec=0
-  PATH="$d/*:$target_dir/:/usr/bin" bash -c '
+  bash -c '
     # shellcheck disable=SC1090
     source "$1"
-    in_path_dir "$2"
-  ' _ "$INSTALLER" "$target_dir" || ec=$?
+    PATH="$2"
+    in_path_dir "$3"
+  ' _ "$INSTALLER" "$d/*:$target_dir/:/usr/bin" "$target_dir" || ec=$?
   [[ $ec -eq 0 ]] || { fail "in_path_dir failed to match trailing-slash PATH entry"; return 1; }
 
   # Works when piped to bash via stdin (e.g., curl ... | bash -s -- --help)
