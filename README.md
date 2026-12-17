@@ -2,6 +2,8 @@
 
 Single-file Bash tool to sample memory usage of a target process and its entire descendant tree over time. It writes a CSV file and can optionally render charts if gnuplot is installed.
 
+![memmark showing live RSS and VSZ graphs for a Python process, followed by previews of run.csv and run.png](docs/memmark.webp)
+
 ## Features
 
 - CSV output of memory usage over time
@@ -103,8 +105,14 @@ The graphs update in place on stderr. Redirecting stderr, using a dumb terminal,
 
 ## PNG charts (optional)
 
-If `gnuplot` is installed and `--chart <png>` is provided, memmark will generate a time series chart using the CSV it produced.
-- By default, it renders RSS, VSZ, and (if present) SWAP as lines.
+The demo combines live graphs with CSV and PNG output. Replace `python3 train.py` with the command you want to track.
+
+```sh
+memmark --graph --out run.csv --chart run.png \
+    --interval 100ms -- python3 train.py
+```
+
+`--graph` displays live memory usage and `--out` writes samples to `run.csv`. If `gnuplot` is installed, `--chart` reads the CSV after sampling ends and plots RSS, VSZ, and any nonzero swap usage in `run.png`.
 
 The script embeds a minimal gnuplot program, so no extra files are required.
 
